@@ -179,7 +179,7 @@ export default function Message({ message }: { message: ChatMessage }) {
                 {bot.results != null && (
                   <div className="p-4" style={{ borderTop: '1px solid rgba(255,255,255,0.05)' }}>
                     <p className="text-[10px] font-mono font-semibold text-gray-600 tracking-widest mb-3 uppercase">
-                      Results — {bot.results.length} row{bot.results.length !== 1 ? 's' : ''}
+                      Results - {bot.results.length} row{bot.results.length !== 1 ? 's' : ''}
                     </p>
                     <ResultsTable results={bot.results} />
                   </div>

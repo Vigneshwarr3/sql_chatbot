@@ -33,6 +33,7 @@ export default function ChatInterface() {
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
   useEffect(() => {
+    if (messages.length === 0) return
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
@@ -89,7 +90,7 @@ export default function ChatInterface() {
       setMessages(prev =>
         prev.map(m =>
           m.id === botId
-            ? { id: botId, role: 'assistant' as const, loading: false, answer: 'Network error — please try again.' }
+            ? { id: botId, role: 'assistant' as const, loading: false, answer: 'Network error - please try again.' }
             : m,
         ),
       )
