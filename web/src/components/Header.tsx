@@ -12,7 +12,7 @@ export default function Header() {
       style={{ background: 'rgba(5,5,7,0.85)', borderBottom: '1px solid var(--border)' }}
     >
       <Link href="/" className="flex items-center select-none group">
-        <span className="font-black tracking-tight text-xl leading-none">
+        <span className="font-black tracking-tight text-xl leading-none uppercase">
           <span className="text-white">Chicago</span>{' '}
           <span className="text-red-600">Crime</span>
         </span>

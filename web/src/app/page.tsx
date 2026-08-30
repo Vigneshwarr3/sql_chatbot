@@ -13,7 +13,7 @@ export default async function Home() {
 
   return (
     <main
-      className="min-h-[calc(100vh-4rem)] flex flex-col"
+      className="h-[calc(100vh-4rem)] flex flex-col overflow-hidden"
       style={{ background: 'var(--bg)' }}
     >
       {/* Subtle dot-grid texture */}
@@ -26,35 +26,36 @@ export default async function Home() {
         }}
       />
 
-      <div className="relative z-10 flex flex-col flex-1">
+      <div className="relative z-10 flex flex-col flex-1 min-h-0">
         {/* ── Hero ── */}
-        <header className="text-center px-6 pt-14 pb-8 select-none">
+        <header className="text-center px-6 pt-6 pb-4 select-none">
           {/* Title */}
-          <h1 className="font-black tracking-tighter leading-none mb-4">
+          <h1 className="font-black tracking-tighter leading-none mb-2 uppercase">
             <span
               className="block text-white"
-              style={{ fontSize: 'clamp(3.5rem, 12vw, 9rem)' }}
+              style={{ fontSize: 'clamp(2rem, 6vw, 4rem)' }}
             >
-              CHICAGO
+              Chicago
             </span>
             <span
               className="block text-red-600"
               style={{
-                fontSize: 'clamp(3.5rem, 12vw, 9rem)',
+                fontSize: 'clamp(2rem, 6vw, 4rem)',
                 textShadow: '0 0 120px rgba(220,38,38,0.35)',
               }}
             >
-              CRIME
+              Crime
             </span>
           </h1>
 
           {/* Description */}
           <p className="text-gray-500 text-sm max-w-xl mx-auto leading-relaxed">
-            Query the Chicago crime database - updated every day with a 10-day lag
+            Chat with Chicago Crime database. <br></br>
+            Data updated every day with a 10-day lag
             {lastUpdated && (
               <> (last updated <span className="text-gray-300 font-medium">{lastUpdated}</span>)</>
             )}
-            {' '}- in natural language and get the answers.
+            {' '}.
           </p>
         </header>
 
@@ -65,7 +66,7 @@ export default async function Home() {
             style={{
               background: 'var(--card)',
               border: '1px solid var(--border)',
-              minHeight: '360px',
+              minHeight: '300px',
             }}
           >
             <ChatInterface />

@@ -24,7 +24,7 @@ function getPool(): Pool {
   return pgPool
 }
 
-const MODEL = process.env.GROQ_MODEL ?? 'llama-3.3-70b-versatile'
+const MODEL = process.env.GROQ_MODEL ?? 'openai/gpt-oss-120b'
 
 // ── Relevance checker (mirrors Python agent) ──────────────────────────────────
 

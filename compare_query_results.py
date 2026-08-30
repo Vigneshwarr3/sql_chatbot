@@ -40,11 +40,11 @@ load_dotenv()
 # ── DB config ─────────────────────────────────────────────────────────────────
 
 DB_CONFIG = {
-    "host":     "100.90.162.48",
-    "port":     5432,
-    "dbname":   "chicago_crime",
-    "user":     "admin",
-    "password": "admin@123",
+    "host":     os.getenv("DB_HOST"),
+    "port":     int(os.getenv("DB_PORT", "5432")),
+    "dbname":   os.getenv("DB_NAME", "chicago_crime"),
+    "user":     os.getenv("DB_USER", "admin"),
+    "password": os.getenv("DB_PASSWORD"),
 }
 
 MAX_ROWS = 20
@@ -57,7 +57,7 @@ LLM_DELAY     = 0.5   # seconds between judge calls to avoid rate-limit bursts
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
 BASE_DIR    = Path(__file__).resolve().parent
-RESULTS_CSV = BASE_DIR / "evaluation_results.csv"
+DEFAULT_RESULTS_CSV = BASE_DIR / "evaluation_results.csv"
 
 
 # ── DB helpers ────────────────────────────────────────────────────────────────
@@ -199,7 +199,19 @@ def main():
                         help="Skip DB query re-run; compute EX from existing result columns")
     parser.add_argument("--skip-llm",   action="store_true",
                         help="Use set-equivalence only; no LLM judge calls")
+    parser.add_argument("--input",      type=Path, default=DEFAULT_RESULTS_CSV,
+                        help="Results CSV to read (default: evaluation_results.csv). "
+                             "Point this at evaluation_results_{stage}.csv to score a "
+                             "prompt-engineering stage's run.")
+    parser.add_argument("--output",     type=Path, default=None,
+                        help="Where to write scored results (default: overwrite --input)")
+    parser.add_argument("--stage",      type=str, default=None,
+                        help="If set, also push ex_hard/ex_soft scores to Langfuse "
+                             "(traces created by experiment_runner.py for this stage)")
     args = parser.parse_args()
+
+    RESULTS_CSV = args.input
+    OUTPUT_CSV  = args.output or args.input
 
     # ── Load CSV ──────────────────────────────────────────────────────────────
     with open(RESULTS_CSV, newline="", encoding="utf-8") as f:
@@ -265,6 +277,13 @@ def main():
         label = "relational" if ex_relational(gt_result, ag_result) else ("llm" if soft else "no-match")
         print(f"    EX hard={hard}  soft={soft}  ({label})")
 
+        if args.stage:
+            try:
+                import langfuse_utils
+                langfuse_utils.push_scores(args.stage, int(qid), hard, soft)
+            except Exception as exc:
+                print(f"      [Langfuse score push skipped: {exc}]")
+
         row = dict(row)
         row["ground_truth_result"] = gt_result
         row["agent_result"]        = ag_result
@@ -289,7 +308,7 @@ def main():
         if col not in existing_fields:
             existing_fields.append(col)
 
-    with open(RESULTS_CSV, "w", newline="", encoding="utf-8") as f:
+    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=existing_fields, quoting=csv.QUOTE_ALL)
         writer.writeheader()
         writer.writerows(all_rows)
@@ -305,7 +324,7 @@ def main():
         print(f"EX hard   : {n_hard}/{n} = {n_hard/n:.0%}")
         print(f"EX soft   : {n_soft}/{n} = {n_soft/n:.0%}")
         print(f"Gain      : +{n_soft - n_hard} rows ({(n_soft-n_hard)/n:.0%})")
-    print(f"Results written to {RESULTS_CSV}")
+    print(f"Results written to {OUTPUT_CSV}")
 
 
 if __name__ == "__main__":

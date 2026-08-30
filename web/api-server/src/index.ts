@@ -9,7 +9,7 @@ import { resolve } from 'path'
 config({ path: resolve(__dirname, '../../.env.local') })
 
 const PORT = parseInt(process.env.PORT ?? '3001', 10)
-const MODEL = process.env.GROQ_MODEL ?? 'llama-3.3-70b-versatile'
+const MODEL = process.env.GROQ_MODEL ?? 'openai/gpt-oss-120b'
 
 // ── Singletons ────────────────────────────────────────────────────────────────
 
