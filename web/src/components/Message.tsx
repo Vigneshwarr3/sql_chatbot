@@ -8,6 +8,8 @@ interface BotMessage {
   sql_query?: string | null
   results?: Record<string, unknown>[] | null
   loading?: boolean
+  /** Langfuse trace id of this answer; present only when tracing is enabled. */
+  trace_id?: string
 }
 
 interface UserMessage {
@@ -86,6 +88,133 @@ function ResultsTable({ results }: { results: Record<string, unknown>[] }) {
           Showing 20 of {results.length} rows
         </p>
       )}
+    </div>
+  )
+}
+
+function ThumbIcon({ down }: { down?: boolean }) {
+  return (
+    <svg
+      className={`w-3.5 h-3.5 ${down ? 'rotate-180' : ''}`}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M7 10v12" />
+      <path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
+    </svg>
+  )
+}
+
+type Vote = 'up' | 'down'
+
+/**
+ * 👍 / 👎 under an answer, sent to /api/feedback as a Langfuse score on the
+ * answer's trace. 👎 is recorded immediately; the optional comment box that
+ * opens afterwards updates the same score.
+ */
+function Feedback({ traceId }: { traceId: string }) {
+  const [vote, setVote] = useState<Vote | null>(null)
+  const [timestamp, setTimestamp] = useState<string | null>(null)
+  const [comment, setComment] = useState('')
+  const [commentSent, setCommentSent] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(false)
+
+  async function send(value: 0 | 1, extra?: { comment: string; timestamp: string }) {
+    setBusy(true)
+    setError(false)
+    try {
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ traceId, value, ...extra }),
+      })
+      if (!res.ok) throw new Error(String(res.status))
+      const data = (await res.json()) as { timestamp?: string }
+      return data.timestamp ?? null
+    } catch {
+      setError(true)
+      return undefined
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function choose(v: Vote) {
+    if (vote || busy) return
+    const ts = await send(v === 'up' ? 1 : 0)
+    if (ts !== undefined) {
+      setVote(v)
+      setTimestamp(ts)
+    }
+  }
+
+  async function sendComment() {
+    if (!comment.trim() || !timestamp || busy) return
+    const ts = await send(0, { comment: comment.trim(), timestamp })
+    if (ts !== undefined) setCommentSent(true)
+  }
+
+  const btn =
+    'w-7 h-7 rounded-md flex items-center justify-center transition-colors disabled:cursor-default'
+
+  return (
+    <div className="px-4 py-2.5" style={{ borderTop: '1px solid rgba(255,255,255,0.06)' }}>
+      <div className="flex items-center gap-2 text-xs text-gray-500">
+        {!vote && <span>Was this helpful?</span>}
+        {vote === 'up' && <span>Thanks for the feedback!</span>}
+        {vote === 'down' && <span>{commentSent ? 'Thanks — that helps us improve.' : 'Thanks. What went wrong?'}</span>}
+        <div className="flex items-center gap-1 ml-auto">
+          <button
+            type="button"
+            aria-label="Helpful"
+            title="Helpful"
+            onClick={() => void choose('up')}
+            disabled={!!vote || busy}
+            className={`${btn} ${vote === 'up' ? 'text-green-500 bg-green-500/10' : 'text-gray-500 hover:text-gray-300 hover:bg-white/5'} ${vote === 'down' ? 'opacity-30' : ''}`}
+          >
+            <ThumbIcon />
+          </button>
+          <button
+            type="button"
+            aria-label="Not helpful"
+            title="Not helpful"
+            onClick={() => void choose('down')}
+            disabled={!!vote || busy}
+            className={`${btn} ${vote === 'down' ? 'text-red-500 bg-red-500/10' : 'text-gray-500 hover:text-gray-300 hover:bg-white/5'} ${vote === 'up' ? 'opacity-30' : ''}`}
+          >
+            <ThumbIcon down />
+          </button>
+        </div>
+      </div>
+
+      {vote === 'down' && !commentSent && (
+        <div className="mt-2 flex gap-2 items-end">
+          <textarea
+            rows={2}
+            maxLength={1000}
+            value={comment}
+            onChange={e => setComment(e.target.value)}
+            placeholder="Optional: e.g. wrong year, wrong district, the number looks off…"
+            className="flex-1 resize-none rounded-md bg-white/[0.03] px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none"
+            style={{ border: '1px solid rgba(255,255,255,0.08)' }}
+          />
+          <button
+            type="button"
+            onClick={() => void sendComment()}
+            disabled={!comment.trim() || busy}
+            className="text-xs px-3 py-1.5 rounded-md bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+          >
+            Send
+          </button>
+        </div>
+      )}
+
+      {error && <p className="mt-1.5 text-xs text-red-400">Couldn&apos;t send feedback. Please try again.</p>}
     </div>
   )
 }
@@ -188,6 +317,9 @@ export default function Message({ message }: { message: ChatMessage }) {
             )}
           </div>
         )}
+
+        {/* Feedback: only when the answer has a Langfuse trace to attach it to */}
+        {!bot.loading && bot.trace_id && <Feedback traceId={bot.trace_id} />}
       </div>
     </div>
   )

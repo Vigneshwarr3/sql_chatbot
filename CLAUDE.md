@@ -40,6 +40,22 @@ A self-hosted Langfuse v4 instance serves all projects. It runs on the productio
 
 Each app uses its own Langfuse project and keys. This app's project is `sql-agent`. Separate production, eval and dev traffic with the `environment` attribute.
 
+How this app uses Langfuse (SDK `@langfuse/*` v6, which needs Node 22+):
+
+- **Setup.** `web/src/instrumentation.ts` registers the `LangfuseSpanProcessor`. This needs `experimental.instrumentationHook` in `next.config.mjs` on Next 14.
+- **Opt-in.** Tracing only runs when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set. Without them the app behaves exactly as before: no `trace_id` and no feedback UI. Keep it that way, so tracing can never break chat.
+- **Trace shape.** `route.ts` makes one `chat` trace per request. It starts from `ROOT_CONTEXT` so the trace isn't parented to Next.js's own span, and it adds a child observation for each step:
+  - `relevance-check` (guardrail)
+  - `fetch-schema` (retriever)
+  - `generate-sql` (generation, one per attempt)
+  - `validate-sql` (guardrail, `WARNING` when invalid)
+  - `run-query` (tool)
+  - `synthesize-answer` / `off-topic-reply` (generations)
+- **Outcome.** The root's `metadata.outcome` is one of `answered | off_topic | no_valid_sql | query_error | db_unavailable | error`.
+- **Feedback.** The client sends a per-visit `sessionId` and an anonymous per-browser `userId` (localStorage), and gets `trace_id` back. `POST /api/feedback` writes a BOOLEAN score named `user_feedback` with id `<traceId>-user_feedback`, so a follow-up comment updates the same score rather than adding a second one.
+- **Server config.** `docker-compose.yml` sets the internal `LANGFUSE_BASE_URL` and `LANGFUSE_TRACING_ENVIRONMENT=production`. The deploy workflow writes `LANGFUSE_RELEASE=<git sha>` to `web/.env.release`.
+- **Reading data back.** Langfuse v4 runs in events-only mode, so the legacy `GET /api/public/traces` endpoint is unavailable. Use the UI or the v2 APIs.
+
 ## Commands
 
 No test suite. Quality is measured by the benchmark repo's evaluation pipeline.
@@ -57,6 +73,7 @@ npm run lint
 
 - `GROQ_API_KEY`, `DATABASE_URL`, `DATABASE_SSL` (`"true"` to enable)
 - `GROQ_MODEL`: optional. The default in `route.ts` is `openai/gpt-oss-120b`.
+- `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`: optional; they enable tracing and feedback. For local dev, also set `LANGFUSE_BASE_URL=https://langfuse.vigneshwarr.com` and `LANGFUSE_TRACING_ENVIRONMENT=development`.
 
 ## Deployment
 

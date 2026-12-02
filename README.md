@@ -14,7 +14,7 @@ You type a question like *"Which district had the most arrests in 2023?"* and th
 
 ## How it works
 
-Chicago crime records (2020–present, ~7 million rows) are ingested weekly into a PostgreSQL database via Airflow. When you ask a question, an AI agent powered by Groq's LLaMA 3.3 70B model translates it into SQL, runs it, and explains what it found.
+Chicago crime records (2020–present, ~7 million rows) are ingested weekly into a PostgreSQL database via Airflow. When you ask a question, an AI agent powered by `openai/gpt-oss-120b` (served by Groq) translates it into SQL, runs it, and explains what it found.
 
 ![System Architecture](images/overall_archi.png)
 
@@ -37,15 +37,22 @@ The agent doesn't just blindly ask the LLM for SQL — it runs through a structu
 
 ---
 
+## Observability
+
+Every question is traced in a self-hosted [Langfuse](https://langfuse.com) instance. Each trace records every pipeline step, including the generated SQL, validation errors and retries, query latency, row counts, and the LLM token usage for each call. Under each answer, users can mark it 👍/👎 and, after a 👎, leave a comment. The vote is saved as a score on that answer's trace, so bad answers can be found, reviewed and turned into test cases. Users are identified only by a random anonymous ID stored in their browser.
+
+---
+
 ## Tech Stack
 
 | | |
 |--|--|
-| **LLM** | Groq — LLaMA 3.3 70B |
-| **Agent framework** | LangGraph (Python) |
+| **LLM** | Groq — `openai/gpt-oss-120b` |
+| **Agent** | TypeScript pipeline in the Next.js API route (a Python LangGraph version is used for the research benchmark) |
 | **Web app** | Next.js 14, React, Tailwind CSS |
 | **Database** | PostgreSQL (~7M rows) |
 | **Data pipeline** | Apache Airflow (weekly ingestion) |
+| **Observability** | Langfuse (self-hosted): traces, token usage, user feedback |
 | **Deployment** | Docker, Cloudflare Tunnel |
 
 ---

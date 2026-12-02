@@ -4,10 +4,13 @@
 # Joins data-infra-network so it can reach:
 #   postgres_db  (PostgreSQL — Airflow stack)
 #   minio        (object store — available but not yet used by this service)
+# Joins observability-network so it can reach:
+#   langfuse-web (self-hosted Langfuse; tracing + user feedback scores)
 #
 # Prerequisites:
-#   docker network create data-infra-network   (already exists if infra is up)
-#   cp .env.example .env && nano .env          (set GROQ_API_KEY)
+#   docker network create data-infra-network     (already exists if infra is up)
+#   docker network create observability-network  (already exists if Langfuse is up)
+#   cp .env.example .env && nano .env            (set GROQ_API_KEY, LANGFUSE_* keys)
 #
 # Usage:
 #   docker compose up -d --build
@@ -27,9 +30,15 @@ services:
     ports:
       - "${HOST_PORT:-9533}:3000"
     env_file:
-      - .env          # contains GROQ_API_KEY (never commit this file)
+      - .env          # GROQ_API_KEY, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY (never commit)
+      - path: .env.release   # LANGFUSE_RELEASE=<git sha>, written by the deploy workflow
+        required: false
     environment:
       NODE_ENV: production
+
+      # ── Langfuse (internal network; tracing is off unless the keys are in .env) ──
+      LANGFUSE_BASE_URL: "http://langfuse-web:3000"
+      LANGFUSE_TRACING_ENVIRONMENT: "production"
 
       # ── Database (internal network — postgres_db is the Airflow stack service) ──
       DATABASE_URL: "postgresql://admin:admin%40123@postgres_db:5432/chicago_crime_new"
@@ -46,6 +55,7 @@ services:
 
     networks:
       - data-infra-network
+      - observability-network
     healthcheck:
       test: ["CMD-SHELL", "curl -fs http://localhost:3000/api/health || exit 1"]
       interval: 30s
@@ -55,4 +65,6 @@ services:
 
 networks:
   data-infra-network:
+    external: true
+  observability-network:
     external: true
