@@ -24,6 +24,7 @@ Usage
 
 import json
 import re
+import threading
 from typing import Literal, Optional, TypedDict
 
 from langchain_community.utilities import SQLDatabase
@@ -45,6 +46,7 @@ class AgentState(TypedDict):
 
 
 _STRIP_FENCE_RE = re.compile(r"^```(?:sql)?\n?|```\s*$", re.IGNORECASE)
+_FENCED_SQL_RE = re.compile(r"```(?:sql)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 
 
 def _relevance_checker(state: AgentState, llm: ChatGroq) -> AgentState:
@@ -110,9 +112,18 @@ def _relevance_checker(state: AgentState, llm: ChatGroq) -> AgentState:
     return state
 
 
+_SCHEMA_CACHE: dict[int, str] = {}
+_SCHEMA_LOCK = threading.Lock()
+
+
 def _schema_fetcher(state: AgentState, db: SQLDatabase) -> AgentState:
+    # The schema is static for the duration of a run, and fetching it over the
+    # network costs ~5s per question, so fetch once per SQLDatabase and reuse.
     try:
-        state["schema"] = db.get_table_info()
+        with _SCHEMA_LOCK:
+            if id(db) not in _SCHEMA_CACHE:
+                _SCHEMA_CACHE[id(db)] = db.get_table_info()
+            state["schema"] = _SCHEMA_CACHE[id(db)]
     except Exception as e:
         state["error_log"].append(f"Schema fetch error: {str(e)}")
         state["schema"] = ""
@@ -142,7 +153,10 @@ def _query_generator(state: AgentState, llm: ChatGroq, system_prompt: str) -> Ag
         # Strip accidental markdown fences — stage1's bare prompt gives the
         # LLM no "no markdown" instruction, so this must not depend on the
         # prompt being tested.
-        sql_query = _STRIP_FENCE_RE.sub("", sql_query).strip()
+        # A bare prompt can also add a preamble ("**SQL Query**") before the
+        # fence, so prefer the fenced block's contents when one exists.
+        fenced = _FENCED_SQL_RE.search(sql_query)
+        sql_query = fenced.group(1).strip() if fenced else _STRIP_FENCE_RE.sub("", sql_query).strip()
         state["sql_query"] = sql_query
         state["last_error"] = None
 
@@ -241,6 +255,46 @@ def build_sql_agent(query_gen_prompt: str, llm: ChatGroq, db: SQLDatabase):
     graph.add_edge("answer_synthesizer", END)
 
     return graph.compile()
+
+
+def build_agent_1(query_gen_prompt: str, llm: ChatGroq, db: SQLDatabase):
+    """agent_1: the simple baseline. No relevance check, no validation, no
+    retry loop — START > schema_fetcher > query_generator > query_runner >
+    answer_synthesizer. Shares node implementations with agent_2 so the only
+    differences are the relevance gate and the validate/retry loop."""
+
+    graph = StateGraph(AgentState)
+
+    graph.add_node("schema_fetcher", lambda s: _schema_fetcher(s, db))
+    graph.add_node("query_generator", lambda s: _query_generator(s, llm, query_gen_prompt))
+    graph.add_node("query_runner", lambda s: _query_runner_simple(s, db))
+    graph.add_node("answer_synthesizer", lambda s: _answer_synthesizer(s, llm))
+
+    graph.add_edge(START, "schema_fetcher")
+    graph.add_edge("schema_fetcher", "query_generator")
+    graph.add_edge("query_generator", "query_runner")
+    graph.add_edge("query_runner", "answer_synthesizer")
+    graph.add_edge("answer_synthesizer", END)
+
+    return graph.compile()
+
+
+def _query_runner_simple(state: AgentState, db: SQLDatabase) -> AgentState:
+    """Runner for agent_1: the generator may return no SQL (INVALID_REQUEST)
+    and there is no validator in front of it, so guard against None."""
+    if not state.get("sql_query"):
+        state["results"] = []
+        state["error_log"].append("Runner: No SQL query to execute")
+        return state
+    return _query_runner(state, db)
+
+
+def build_agent_2(query_gen_prompt: str, llm: ChatGroq, db: SQLDatabase):
+    """agent_2: the full pipeline (relevance check, validation, retry loop)."""
+    return build_sql_agent(query_gen_prompt, llm, db)
+
+
+AGENTS = {"agent_1": build_agent_1, "agent_2": build_agent_2}
 
 
 def invoke_agent(app, question: str, config: Optional[dict] = None) -> dict:
