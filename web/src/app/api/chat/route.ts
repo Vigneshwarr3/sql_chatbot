@@ -1,6 +1,57 @@
 import { NextRequest, NextResponse } from 'next/server'
 import Groq from 'groq-sdk'
 import { Pool } from 'pg'
+import { ROOT_CONTEXT, context } from '@opentelemetry/api'
+import { getActiveTraceId, propagateAttributes, startActiveObservation } from '@langfuse/tracing'
+import { cleanClientId, errorMessage, tracingEnabled } from '@/lib/langfuse'
+
+// ── Tracing ───────────────────────────────────────────────────────────────────
+// Each request becomes one Langfuse trace ("chat") with one child observation
+// per pipeline step. LLM calls are recorded as generations (model, prompt,
+// output, token usage). When Langfuse keys are not set, nothing is exported
+// and these wrappers simply run the wrapped code.
+
+type LLMMessage = { role: 'system' | 'user'; content: string }
+
+/** Anything with a Langfuse-style update() that accepts a level and status message. */
+type Updatable = { update(attrs: { level?: 'WARNING' | 'ERROR'; statusMessage?: string }): unknown }
+
+/** Run fn; if it throws, mark the observation as ERROR before rethrowing. */
+async function markErrors<T>(obs: Updatable, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  } catch (e) {
+    obs.update({ level: 'ERROR', statusMessage: errorMessage(e) })
+    throw e
+  }
+}
+
+/** One traced Groq chat completion. Returns the message text. */
+function llm(
+  name: string,
+  messages: LLMMessage[],
+  temperature: number,
+  metadata?: Record<string, unknown>,
+): Promise<string> {
+  return startActiveObservation(
+    name,
+    gen =>
+      markErrors(gen, async () => {
+        gen.update({ model: MODEL, modelParameters: { temperature }, input: messages, metadata })
+        const res = await getGroq().chat.completions.create({ model: MODEL, temperature, messages })
+        const content = res.choices[0]?.message?.content ?? ''
+        const u = res.usage
+        gen.update({
+          output: content,
+          usageDetails: u
+            ? { input: u.prompt_tokens ?? 0, output: u.completion_tokens ?? 0, total: u.total_tokens ?? 0 }
+            : undefined,
+        })
+        return content
+      }),
+    { asType: 'generation' },
+  )
+}
 
 // ── Singletons (reused across warm serverless invocations) ────────────────────
 
@@ -135,20 +186,26 @@ Lookup tables:
 8. Return ONLY the SQL query — no explanations, no markdown fences.
 9. If the question cannot be answered with SELECT, respond with exactly: INVALID_REQUEST`
 
-async function generateSQL(question: string, schema: string, lastError?: string): Promise<string | null> {
+async function generateSQL(
+  question: string,
+  schema: string,
+  attempt: number,
+  lastError?: string,
+): Promise<string | null> {
   let userContent = `Schema:\n${schema}\n\nQuestion: ${question}`
   if (lastError) {
     userContent += `\n\nPrevious query failed validation with this error:\n${lastError}\nPlease fix the query.`
   }
-  const res = await getGroq().chat.completions.create({
-    model: MODEL,
-    temperature: 0,
-    messages: [
+  const content = await llm(
+    'generate-sql',
+    [
       { role: 'system', content: SYSTEM_PROMPT },
       { role: 'user', content: userContent },
     ],
-  })
-  let sql = res.choices[0].message.content?.trim() ?? ''
+    0,
+    { attempt, isRetry: attempt > 1 },
+  )
+  let sql = content.trim()
   if (sql.includes('INVALID_REQUEST')) return null
   sql = sql.replace(/^```(?:sql)?\n?|```\s*$/gi, '').trim()
   return sql || null
@@ -156,30 +213,55 @@ async function generateSQL(question: string, schema: string, lastError?: string)
 
 // ── SQL validator ─────────────────────────────────────────────────────────────
 
-async function validateSQL(sql: string): Promise<{ valid: boolean; error?: string }> {
-  if (/\b(UPDATE|DELETE|DROP|INSERT|ALTER)\b/i.test(sql))
-    return { valid: false, error: 'DML statement detected' }
-  const client = await getPool().connect()
-  try {
-    await client.query(`EXPLAIN ${sql}`)
-    return { valid: true }
-  } catch (e) {
-    return { valid: false, error: e instanceof Error ? e.message : String(e) }
-  } finally {
-    client.release()
-  }
+function validateSQL(sql: string, attempt: number): Promise<{ valid: boolean; error?: string }> {
+  return startActiveObservation(
+    'validate-sql',
+    async obs => {
+      obs.update({ input: { sql }, metadata: { attempt } })
+      let result: { valid: boolean; error?: string }
+      if (/\b(UPDATE|DELETE|DROP|INSERT|ALTER)\b/i.test(sql)) {
+        result = { valid: false, error: 'DML statement detected' }
+      } else {
+        const client = await getPool().connect()
+        try {
+          await client.query(`EXPLAIN ${sql}`)
+          result = { valid: true }
+        } catch (e) {
+          result = { valid: false, error: errorMessage(e) }
+        } finally {
+          client.release()
+        }
+      }
+      obs.update({
+        output: result,
+        ...(result.valid ? {} : { level: 'WARNING' as const, statusMessage: result.error }),
+      })
+      return result
+    },
+    { asType: 'guardrail' },
+  )
 }
 
 // ── Query runner ──────────────────────────────────────────────────────────────
 
-async function runQuery(sql: string): Promise<Record<string, unknown>[]> {
-  const client = await getPool().connect()
-  try {
-    const { rows } = await client.query(sql)
-    return rows
-  } finally {
-    client.release()
-  }
+function runQuery(sql: string): Promise<Record<string, unknown>[]> {
+  return startActiveObservation(
+    'run-query',
+    obs =>
+      markErrors(obs, async () => {
+        obs.update({ input: { sql } })
+        const client = await getPool().connect()
+        try {
+          const { rows } = await client.query(sql)
+          // Record the row count and a small sample, not the whole result set.
+          obs.update({ output: { rowCount: rows.length, sample: rows.slice(0, 10) } })
+          return rows
+        } finally {
+          client.release()
+        }
+      }),
+    { asType: 'tool' },
+  )
 }
 
 // ── Answer synthesizer ────────────────────────────────────────────────────────
@@ -189,10 +271,9 @@ async function synthesizeAnswer(
   results: Record<string, unknown>[],
 ): Promise<string> {
   const sample = JSON.stringify(results.slice(0, 10), null, 2)
-  const res = await getGroq().chat.completions.create({
-    model: MODEL,
-    temperature: 0.3,
-    messages: [
+  const content = await llm(
+    'synthesize-answer',
+    [
       {
         role: 'system',
         content:
@@ -203,15 +284,15 @@ async function synthesizeAnswer(
         content: `Question: ${question}\n\nSQL Results (${results.length} rows total):\n${sample}\n\nSummarise.`,
       },
     ],
-  })
-  return res.choices[0].message.content ?? 'No summary available.'
+    0.3,
+  )
+  return content || 'No summary available.'
 }
 
 async function irrelevantResponse(question: string): Promise<string> {
-  const res = await getGroq().chat.completions.create({
-    model: MODEL,
-    temperature: 0.3,
-    messages: [
+  const content = await llm(
+    'off-topic-reply',
+    [
       {
         role: 'system',
         content:
@@ -219,73 +300,185 @@ async function irrelevantResponse(question: string): Promise<string> {
       },
       { role: 'user', content: `User question: ${question}` },
     ],
-  })
-  return res.choices[0].message.content ?? 'I can only answer questions about Chicago crime data.'
+    0.3,
+  )
+  return content || 'I can only answer questions about Chicago crime data.'
+}
+
+// ── Pipeline ──────────────────────────────────────────────────────────────────
+
+/**
+ * How a request ended. Recorded on the trace so failures can be filtered in Langfuse:
+ *   answered      SQL ran and the answer was summarized
+ *   off_topic     the relevance check rejected the question
+ *   no_valid_sql  no SQL passed validation within 3 attempts (or the model returned INVALID_REQUEST)
+ *   query_error   validated SQL failed when executed
+ *   db_unavailable the schema could not be fetched
+ *   error         unexpected exception
+ */
+type Outcome = 'answered' | 'off_topic' | 'no_valid_sql' | 'query_error' | 'db_unavailable' | 'error'
+
+type PipelineResult = {
+  outcome: Outcome
+  status: number
+  body: Record<string, unknown>
+  attempts: number
+  rowCount?: number
+}
+
+async function runPipeline(question: string): Promise<PipelineResult> {
+  const relevant = await startActiveObservation(
+    'relevance-check',
+    async obs => {
+      const ok = isRelevant(question)
+      obs.update({ input: { question }, output: { relevant: ok } })
+      return ok
+    },
+    { asType: 'guardrail' },
+  )
+
+  if (!relevant) {
+    const answer = await irrelevantResponse(question)
+    return { outcome: 'off_topic', status: 200, attempts: 0, body: { answer, sql_query: null, results: null } }
+  }
+
+  let schema: string
+  try {
+    schema = await startActiveObservation(
+      'fetch-schema',
+      obs =>
+        markErrors(obs, async () => {
+          const s = await fetchSchema()
+          const tables = Array.from(s.matchAll(/CREATE TABLE (\S+)/g), m => m[1])
+          obs.update({ output: { tables, chars: s.length } })
+          return s
+        }),
+      { asType: 'retriever' },
+    )
+  } catch {
+    return {
+      outcome: 'db_unavailable',
+      status: 503,
+      attempts: 0,
+      body: { error: 'Database connection failed. Check your DATABASE_URL environment variable.' },
+    }
+  }
+
+  // Generate + validate SQL with up to 3 attempts
+  let sql: string | null = null
+  let lastError: string | undefined
+  let attempts = 0
+  for (let attempt = 1; attempt <= 3 && !sql; attempt++) {
+    attempts = attempt
+    const candidate = await generateSQL(question, schema, attempt, lastError)
+    if (!candidate) break
+    const { valid, error } = await validateSQL(candidate, attempt)
+    if (valid) {
+      sql = candidate
+    } else {
+      lastError = error
+    }
+  }
+
+  if (!sql) {
+    return {
+      outcome: 'no_valid_sql',
+      status: 200,
+      attempts,
+      body: { answer: 'Unable to generate a valid SQL query after 3 attempts.', sql_query: null, results: null },
+    }
+  }
+
+  let results: Record<string, unknown>[] = []
+  try {
+    results = await runQuery(sql)
+  } catch (e: unknown) {
+    return {
+      outcome: 'query_error',
+      status: 200,
+      attempts,
+      body: { answer: `Query ran but returned an error: ${errorMessage(e)}`, sql_query: sql, results: null },
+    }
+  }
+
+  const answer = await synthesizeAnswer(question, results)
+  return {
+    outcome: 'answered',
+    status: 200,
+    attempts,
+    rowCount: results.length,
+    body: { answer, sql_query: sql, results },
+  }
 }
 
 // ── Route handler ─────────────────────────────────────────────────────────────
 
 export async function POST(req: NextRequest) {
+  let body: { question?: unknown; sessionId?: unknown; userId?: unknown }
   try {
-    const { question } = (await req.json()) as { question?: string }
-    if (!question?.trim()) {
-      return NextResponse.json({ error: 'Question is required.' }, { status: 400 })
-    }
-
-    if (!isRelevant(question)) {
-      const answer = await irrelevantResponse(question)
-      return NextResponse.json({ answer, sql_query: null, results: null })
-    }
-
-    let schema: string
-    try {
-      schema = await fetchSchema()
-    } catch {
-      return NextResponse.json(
-        { error: 'Database connection failed. Check your DATABASE_URL environment variable.' },
-        { status: 503 },
-      )
-    }
-
-    // Generate + validate SQL with up to 3 retries
-    let sql: string | null = null
-    let lastError: string | undefined
-    for (let attempt = 0; attempt < 3 && !sql; attempt++) {
-      const candidate = await generateSQL(question, schema, lastError)
-      if (!candidate) break
-      const { valid, error } = await validateSQL(candidate)
-      if (valid) {
-        sql = candidate
-      } else {
-        lastError = error
-      }
-    }
-
-    if (!sql) {
-      return NextResponse.json({
-        answer: 'Unable to generate a valid SQL query after 3 attempts.',
-        sql_query: null,
-        results: null,
-      })
-    }
-
-    let results: Record<string, unknown>[] = []
-    try {
-      results = await runQuery(sql)
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e)
-      return NextResponse.json({
-        answer: `Query ran but returned an error: ${msg}`,
-        sql_query: sql,
-        results: null,
-      })
-    }
-
-    const answer = await synthesizeAnswer(question, results)
-    return NextResponse.json({ answer, sql_query: sql, results })
-  } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : String(e)
-    console.error('[chat] error:', msg)
-    return NextResponse.json({ error: 'Internal server error.', details: msg }, { status: 500 })
+    body = (await req.json()) as typeof body
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 })
   }
+  const question = typeof body.question === 'string' ? body.question : ''
+  if (!question.trim()) {
+    return NextResponse.json({ error: 'Question is required.' }, { status: 400 })
+  }
+
+  // Start from an empty context so this request is its own trace root
+  // instead of a child of Next.js's internal request span.
+  return context.with(ROOT_CONTEXT, () =>
+    startActiveObservation(
+      'chat',
+      root =>
+        propagateAttributes(
+          {
+            traceName: 'chat',
+            userId: cleanClientId(body.userId),
+            sessionId: cleanClientId(body.sessionId),
+            metadata: { model: MODEL },
+          },
+          async () => {
+            root.update({ input: { question } })
+            const traceId = tracingEnabled ? getActiveTraceId() : undefined
+
+            let result: PipelineResult
+            try {
+              result = await runPipeline(question)
+            } catch (e: unknown) {
+              const msg = errorMessage(e)
+              console.error('[chat] error:', msg)
+              result = {
+                outcome: 'error',
+                status: 500,
+                attempts: 0,
+                body: { error: 'Internal server error.', details: msg },
+              }
+            }
+
+            const level =
+              result.outcome === 'error' || result.outcome === 'db_unavailable'
+                ? ('ERROR' as const)
+                : result.outcome === 'no_valid_sql' || result.outcome === 'query_error'
+                  ? ('WARNING' as const)
+                  : undefined
+            root.update({
+              output: {
+                answer: result.body.answer ?? result.body.error,
+                sql_query: result.body.sql_query ?? null,
+                rowCount: result.rowCount ?? null,
+              },
+              metadata: { outcome: result.outcome, attempts: result.attempts },
+              ...(level ? { level, statusMessage: result.outcome } : {}),
+            })
+
+            return NextResponse.json(
+              { ...result.body, ...(traceId ? { trace_id: traceId } : {}) },
+              { status: result.status },
+            )
+          },
+        ),
+      { asType: 'agent' },
+    ),
+  )
 }

@@ -36,6 +36,9 @@ jobs:
             echo "Pulling latest code..."
             git -C .. pull origin main
 
+            # Tag Langfuse traces with the deployed commit (read via env_file in docker-compose.yml)
+            echo "LANGFUSE_RELEASE=$(git -C .. rev-parse --short HEAD)" > .env.release
+
             echo "Stopping and removing containers..."
             sudo docker compose down --remove-orphans || true
             sudo docker rm -f sql-agent-web 2>/dev/null || true

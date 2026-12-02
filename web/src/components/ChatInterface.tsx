@@ -10,6 +10,22 @@ function uuid() {
   })
 }
 
+// Anonymous, random per-browser id so Langfuse can count unique and returning
+// users. Not tied to any personal data; clearing site data resets it.
+const USER_ID_KEY = 'text2sql_anon_user_id'
+function getAnonUserId(): string {
+  try {
+    let id = localStorage.getItem(USER_ID_KEY)
+    if (!id) {
+      id = uuid()
+      localStorage.setItem(USER_ID_KEY, id)
+    }
+    return id
+  } catch {
+    return uuid() // storage blocked (e.g. private mode): fall back to a per-visit id
+  }
+}
+
 const SUGGESTIONS = [
   'How many crimes were reported in 2023?',
   'What are the top 5 crime types?',
@@ -31,6 +47,9 @@ export default function ChatInterface() {
   const [busy, setBusy] = useState(false)
   const bottomRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  // One chat session per page visit; groups this conversation's traces in Langfuse.
+  const sessionIdRef = useRef<string>(uuid())
+  const userIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (messages.length === 0) return
@@ -60,16 +79,18 @@ export default function ChatInterface() {
     setBusy(true)
 
     try {
+      userIdRef.current ??= getAnonUserId()
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question }),
+        body: JSON.stringify({ question, sessionId: sessionIdRef.current, userId: userIdRef.current }),
       })
       const data = (await res.json()) as {
         answer?: string
         sql_query?: string | null
         results?: Record<string, unknown>[] | null
         error?: string
+        trace_id?: string
       }
 
       setMessages(prev =>
@@ -82,6 +103,7 @@ export default function ChatInterface() {
                 answer: data.answer ?? data.error ?? 'An unexpected error occurred.',
                 sql_query: data.sql_query ?? null,
                 results: data.results ?? null,
+                trace_id: data.trace_id,
               }
             : m,
         ),

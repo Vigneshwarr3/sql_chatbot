@@ -34,6 +34,7 @@ htmlcov/
 # Local environment / secrets
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 .env.local

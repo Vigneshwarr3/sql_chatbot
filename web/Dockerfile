@@ -1,5 +1,6 @@
+# Node 22+ is required by the Langfuse SDK (@langfuse/*).
 # ─── Stage 1: Install dependencies ───────────────────────────────────────────
-FROM node:20-alpine AS deps
+FROM node:22-alpine AS deps
 WORKDIR /app
 # pg needs python3 + make + g++ to compile native bindings on Alpine
 RUN apk add --no-cache python3 make g++
@@ -7,7 +8,7 @@ COPY package*.json ./
 RUN npm ci --no-audit --no-fund
 
 # ─── Stage 2: Build ───────────────────────────────────────────────────────────
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 RUN apk add --no-cache python3 make g++
 COPY --from=deps /app/node_modules ./node_modules
@@ -16,7 +17,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
 # ─── Stage 3: Minimal production runner ───────────────────────────────────────
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 WORKDIR /app
 
 RUN apk add --no-cache curl && \
@@ -27,6 +28,8 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=3000
 ENV HOSTNAME=0.0.0.0
+# src/instrumentation.ts handles SIGTERM itself: flush Langfuse spans, then exit
+ENV NEXT_MANUAL_SIG_HANDLE=true
 
 # standalone output includes only what's needed to run the server
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./

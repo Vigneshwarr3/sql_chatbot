@@ -7,3 +7,4 @@ api-server/
 *.md
 .git/
 .gitignore
+.env.release

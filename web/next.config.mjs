@@ -2,8 +2,18 @@
 const nextConfig = {
   output: 'standalone',
   experimental: {
-    // Keep pg and groq-sdk as external deps so standalone tracing includes them
-    serverExternalPackages: ['pg', 'groq-sdk'],
+    // Next 14: run src/instrumentation.ts on server start (Langfuse tracing setup)
+    instrumentationHook: true,
+    // Load these from node_modules at runtime instead of bundling them.
+    // (Next 14 name; renamed `serverExternalPackages` in Next 15.)
+    serverComponentsExternalPackages: [
+      'pg',
+      'groq-sdk',
+      '@langfuse/otel',
+      '@langfuse/tracing',
+      '@langfuse/client',
+      '@opentelemetry/sdk-trace-node',
+    ],
   },
   async rewrites() {
     // When BACKEND_URL is set (Vercel/remote proxy mode), forward /api/chat there.
