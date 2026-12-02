@@ -17,8 +17,16 @@ jobs:
           authkey: ${{ secrets.TS_AUTHKEY }}
           args: --ssh
 
-      - name: Wait for network
-        run: sleep 10
+      # Wait until the server is actually reachable over the tailnet (not a fixed
+      # sleep). A failed deploy on 2026-12-02 never reached sshd within the SSH
+      # action's 30 s default timeout.
+      - name: Wait for server over Tailscale
+        run: |
+          for i in $(seq 1 24); do
+            if tailscale ping -c 1 --timeout 5s 100.90.162.48; then exit 0; fi
+            echo "server not reachable yet (attempt $i/24)"; sleep 5
+          done
+          echo "::error::server 100.90.162.48 unreachable over Tailscale after ~3 min"; exit 1
 
       - name: Deploy to server
         uses: appleboy/ssh-action@v1.0.3
@@ -26,6 +34,8 @@ jobs:
           host: 100.90.162.48
           username: vicky
           key: ${{ secrets.SSH_PRIVATE_KEY }}
+          timeout: 120s          # SSH connect timeout (default 30s)
+          command_timeout: 20m   # docker build can be slow
           script: |
             set -e
             export PATH=$PATH:/snap/bin:/usr/local/bin:/usr/bin

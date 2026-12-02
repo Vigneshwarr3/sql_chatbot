@@ -184,7 +184,8 @@ Lookup tables:
 6. Use CTEs (WITH clauses) for multi-step aggregations or window function pipelines.
 7. For percentage calculations use: ROUND(100.0 * numerator / NULLIF(denominator, 0), 2).
 8. Return ONLY the SQL query — no explanations, no markdown fences.
-9. If the question cannot be answered with SELECT, respond with exactly: INVALID_REQUEST`
+9. Always write a SQL query for the user question and get the result from database.
+10. If the question cannot be answered with SELECT, respond with exactly: INVALID_REQUEST`
 
 async function generateSQL(
   question: string,
