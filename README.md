@@ -28,7 +28,8 @@ The agent doesn't just blindly ask the LLM for SQL — it runs through a structu
 
 | Step | What happens |
 |------|-------------|
-| **Relevance Check** | Filters out off-topic questions (math, trivia, etc.) before wasting API calls |
+| **Follow-up Rewriting** | For follow-ups ("what about 2022?"), rewrites the question into a standalone one using the conversation so far |
+| **Relevance Check** | An LLM classifier decides whether the crime database can answer the question. It copes with typos and informal wording, and turns away off-topic questions without making up facts |
 | **Schema Fetch** | Reads the live database structure so the LLM knows exactly what columns exist |
 | **Generate Query** | LLM writes a SQL query tailored to the question |
 | **Validate Query** | Checks for syntax errors and blocks any data-modifying statements — retries up to 3× |

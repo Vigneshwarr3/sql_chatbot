@@ -10,6 +10,11 @@ interface BotMessage {
   loading?: boolean
   /** Langfuse trace id of this answer; present only when tracing is enabled. */
   trace_id?: string
+  /** For follow-ups: how the agent understood the question in context. Not shown;
+   *  sent back in the conversation history so later follow-ups have the full context. */
+  standalone_question?: string
+  /** Request failed (network/server error); excluded from conversation memory. */
+  failed?: boolean
 }
 
 interface UserMessage {

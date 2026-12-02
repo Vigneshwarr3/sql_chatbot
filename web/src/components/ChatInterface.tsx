@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import Message, { type ChatMessage } from './Message'
+import { type HistoryTurn, MAX_HISTORY_TURNS, toHistoryTurn } from '@/lib/history'
 
 function uuid() {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
@@ -24,6 +25,18 @@ function getAnonUserId(): string {
   } catch {
     return uuid() // storage blocked (e.g. private mode): fall back to a per-visit id
   }
+}
+
+/** The last few completed question → answer exchanges, oldest first. Failed requests are skipped. */
+function buildHistory(messages: ChatMessage[]): HistoryTurn[] {
+  const turns: HistoryTurn[] = []
+  for (let i = 1; i < messages.length; i++) {
+    const prev = messages[i - 1]
+    const m = messages[i]
+    if (m.role !== 'assistant' || m.loading || m.failed || !m.answer || prev.role !== 'user') continue
+    turns.push(toHistoryTurn(prev.content, m))
+  }
+  return turns.slice(-MAX_HISTORY_TURNS)
 }
 
 const SUGGESTIONS = [
@@ -70,6 +83,10 @@ export default function ChatInterface() {
 
     const userId = uuid()
     const botId = uuid()
+    // Conversation memory: send the last few completed exchanges so follow-ups
+    // ("what about 2022?") can be understood. Lives only in this page; a reload
+    // starts a fresh conversation.
+    const history = buildHistory(messages)
 
     setMessages(prev => [
       ...prev,
@@ -83,7 +100,7 @@ export default function ChatInterface() {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question, sessionId: sessionIdRef.current, userId: userIdRef.current }),
+        body: JSON.stringify({ question, sessionId: sessionIdRef.current, userId: userIdRef.current, history }),
       })
       const data = (await res.json()) as {
         answer?: string
@@ -91,6 +108,7 @@ export default function ChatInterface() {
         results?: Record<string, unknown>[] | null
         error?: string
         trace_id?: string
+        standalone_question?: string
       }
 
       setMessages(prev =>
@@ -104,6 +122,8 @@ export default function ChatInterface() {
                 sql_query: data.sql_query ?? null,
                 results: data.results ?? null,
                 trace_id: data.trace_id,
+                standalone_question: data.standalone_question,
+                failed: !res.ok || !data.answer,
               }
             : m,
         ),
@@ -112,7 +132,7 @@ export default function ChatInterface() {
       setMessages(prev =>
         prev.map(m =>
           m.id === botId
-            ? { id: botId, role: 'assistant' as const, loading: false, answer: 'Network error - please try again.' }
+            ? { id: botId, role: 'assistant' as const, loading: false, failed: true, answer: 'Network error - please try again.' }
             : m,
         ),
       )
