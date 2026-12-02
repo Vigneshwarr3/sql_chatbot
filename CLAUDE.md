@@ -25,6 +25,15 @@ The research side of the project (the prompt-engineering experiments, the 100-qu
 
 `route.ts` runs a fixed pipeline per request: relevance check (keyword heuristics) → schema fetch (`information_schema`) → generate SQL (Groq LLM) → validate (`EXPLAIN` plus a DML block) with up to 3 generate/validate attempts, feeding the last error back to the model → run query → synthesize answer (LLM). Questions judged off-topic get a polite LLM refusal instead.
 
+**Conversation memory (follow-up questions).**
+
+- **Where history lives.** The browser holds the conversation, and a page reload starts a fresh one. With each question it sends the last 5 completed turns as `history`: question, interpreted question, SQL, answer, row count, first rows. The server stays stateless.
+- **Validation.** `web/src/lib/history.ts` treats that history as untrusted input: it caps the number of turns and the field lengths. Any SQL generated from it still goes through normal validation.
+- **Rewriting.** When there is history, a `contextualize-question` LLM step runs first. It rewrites the follow-up into a standalone question, e.g. "what about 2022?" → "How many thefts … in 2022?". Every later step uses the rewritten question, which is how the keyword relevance check still works.
+- **Previous SQL.** `generate-sql` also gets the earlier turns' SQL, so "by month" or "only arrests" modifies the previous query.
+- **Response.** The response includes `standalone_question` when the question was rewritten, and the UI shows it as "Interpreted as: …".
+- **Why not Langfuse or a database.** Langfuse is deliberately not the memory store: ingestion is asynchronous, which would race with fast follow-ups, and tracing must stay optional. Because sessions end on reload, no database is needed.
+
 The app targets the `chicago_crime_new` database, which has a normalized schema: a `crime_incidents` fact table plus the `district_names`, `community_area_names` and `ward_names` lookup tables. The system prompt therefore teaches the model to JOIN on names rather than hardcode numeric IDs.
 
 The Python LangGraph pipeline in the benchmark repo implements the same node sequence and relevance heuristics, but against a different database (`chicago_crime`, a single flat table) with different prompts. **The two do not share code. A behavior fix in one (heuristics, retry logic, quoting rules) has to be ported to the other by hand.**

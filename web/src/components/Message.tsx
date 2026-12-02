@@ -10,6 +10,10 @@ interface BotMessage {
   loading?: boolean
   /** Langfuse trace id of this answer; present only when tracing is enabled. */
   trace_id?: string
+  /** For follow-ups: how the agent understood the question in context. */
+  standalone_question?: string
+  /** Request failed (network/server error); excluded from conversation memory. */
+  failed?: boolean
 }
 
 interface UserMessage {
@@ -270,9 +274,16 @@ export default function Message({ message }: { message: ChatMessage }) {
           {bot.loading ? (
             <LoadingDots />
           ) : (
-            <p className="text-gray-200 text-sm leading-relaxed whitespace-pre-wrap">
-              {bot.answer}
-            </p>
+            <>
+              {bot.standalone_question && (
+                <p className="text-xs text-gray-500 mb-2 italic">
+                  Interpreted as: {bot.standalone_question}
+                </p>
+              )}
+              <p className="text-gray-200 text-sm leading-relaxed whitespace-pre-wrap">
+                {bot.answer}
+              </p>
+            </>
           )}
         </div>
 

@@ -4,6 +4,7 @@ import { Pool } from 'pg'
 import { ROOT_CONTEXT, context } from '@opentelemetry/api'
 import { getActiveTraceId, propagateAttributes, startActiveObservation } from '@langfuse/tracing'
 import { cleanClientId, errorMessage, tracingEnabled } from '@/lib/langfuse'
+import { type HistoryTurn, formatHistory, parseHistory } from '@/lib/history'
 
 // ── Tracing ───────────────────────────────────────────────────────────────────
 // Each request becomes one Langfuse trace ("chat") with one child observation
@@ -191,9 +192,20 @@ async function generateSQL(
   question: string,
   schema: string,
   attempt: number,
+  history: HistoryTurn[],
   lastError?: string,
 ): Promise<string | null> {
-  let userContent = `Schema:\n${schema}\n\nQuestion: ${question}`
+  let userContent = `Schema:\n${schema}\n\n`
+  // Earlier SQL in this conversation lets follow-ups like "now by month" or
+  // "only arrests" modify the previous query instead of starting over.
+  const withSql = history.filter(t => t.sql)
+  if (withSql.length) {
+    userContent +=
+      `Earlier questions in this conversation and the SQL that answered them (oldest first). ` +
+      `If the question builds on one of them, start from that query and change only what the question asks:\n\n` +
+      `${formatHistory(withSql, { includeResults: false })}\n\n`
+  }
+  userContent += `Question: ${question}`
   if (lastError) {
     userContent += `\n\nPrevious query failed validation with this error:\n${lastError}\nPlease fix the query.`
   }
@@ -290,6 +302,47 @@ async function synthesizeAnswer(
   return content || 'No summary available.'
 }
 
+// ── Follow-up rewriting (conversation memory) ────────────────────────────────
+
+const CONTEXTUALIZE_PROMPT = `You rewrite follow-up messages in a conversation about Chicago crime data into standalone questions.
+
+Given the conversation so far and the user's latest message, rewrite the latest message so it can be understood on its own, without the conversation. Resolve references such as "it", "that", "those", "the same", "what about 2022?", "by month", "only arrests", "the first one" using the earlier questions, SQL and answers.
+
+Rules:
+- Keep every filter from the earlier question that still applies (crime type, district / community area / ward, year, arrest status, ...) unless the user changes or removes it.
+- If the latest message is already a standalone question, or is unrelated to the conversation, return it unchanged.
+- Do not answer the question. Do not add conditions the user did not ask for or imply.
+- Return ONLY the rewritten question on a single line, with no quotes, labels or explanation.`
+
+/**
+ * Turn a follow-up ("what about 2022?") into a standalone question using the
+ * conversation history, so the rest of the pipeline (relevance check, SQL
+ * generation) sees a complete question. Only called when there is history.
+ */
+async function contextualizeQuestion(question: string, history: HistoryTurn[]): Promise<string> {
+  const content = await llm(
+    'contextualize-question',
+    [
+      { role: 'system', content: CONTEXTUALIZE_PROMPT },
+      {
+        role: 'user',
+        content:
+          `Conversation so far (oldest first):\n\n${formatHistory(history, { includeResults: true })}\n\n` +
+          `Latest message: ${question}\n\nStandalone question:`,
+      },
+    ],
+    0,
+    { historyTurns: history.length },
+  )
+  const rewritten = (content.split('\n').find(l => l.trim()) ?? '')
+    .trim()
+    .replace(/^(standalone question|question)\s*:\s*/i, '')
+    .replace(/^["'“”]+|["'“”]+$/g, '')
+    .trim()
+    .slice(0, 500)
+  return rewritten || question
+}
+
 async function irrelevantResponse(question: string): Promise<string> {
   const content = await llm(
     'off-topic-reply',
@@ -325,9 +378,38 @@ type PipelineResult = {
   body: Record<string, unknown>
   attempts: number
   rowCount?: number
+  /** Set when a follow-up was rewritten into a different standalone question. */
+  standaloneQuestion?: string
 }
 
-async function runPipeline(question: string): Promise<PipelineResult> {
+const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+
+async function runPipeline(originalQuestion: string, history: HistoryTurn[]): Promise<PipelineResult> {
+  // Follow-ups are rewritten into standalone questions first, so every later
+  // step works on a complete question. The first turn of a conversation skips
+  // this (no extra LLM call). If rewriting fails, fall back to the original.
+  let question = originalQuestion
+  if (history.length) {
+    try {
+      question = await contextualizeQuestion(originalQuestion, history)
+    } catch (e) {
+      console.error('[chat] contextualize failed, using original question:', errorMessage(e))
+    }
+  }
+  const standaloneQuestion = normalize(question) !== normalize(originalQuestion) ? question : undefined
+  const withStandalone = (r: PipelineResult): PipelineResult =>
+    standaloneQuestion
+      ? { ...r, standaloneQuestion, body: { ...r.body, standalone_question: standaloneQuestion } }
+      : r
+
+  return withStandalone(await answerQuestion(question, originalQuestion, history))
+}
+
+async function answerQuestion(
+  question: string,
+  originalQuestion: string,
+  history: HistoryTurn[],
+): Promise<PipelineResult> {
   const relevant = await startActiveObservation(
     'relevance-check',
     async obs => {
@@ -339,7 +421,7 @@ async function runPipeline(question: string): Promise<PipelineResult> {
   )
 
   if (!relevant) {
-    const answer = await irrelevantResponse(question)
+    const answer = await irrelevantResponse(originalQuestion)
     return { outcome: 'off_topic', status: 200, attempts: 0, body: { answer, sql_query: null, results: null } }
   }
 
@@ -371,7 +453,7 @@ async function runPipeline(question: string): Promise<PipelineResult> {
   let attempts = 0
   for (let attempt = 1; attempt <= 3 && !sql; attempt++) {
     attempts = attempt
-    const candidate = await generateSQL(question, schema, attempt, lastError)
+    const candidate = await generateSQL(question, schema, attempt, history, lastError)
     if (!candidate) break
     const { valid, error } = await validateSQL(candidate, attempt)
     if (valid) {
@@ -415,7 +497,7 @@ async function runPipeline(question: string): Promise<PipelineResult> {
 // ── Route handler ─────────────────────────────────────────────────────────────
 
 export async function POST(req: NextRequest) {
-  let body: { question?: unknown; sessionId?: unknown; userId?: unknown }
+  let body: { question?: unknown; sessionId?: unknown; userId?: unknown; history?: unknown }
   try {
     body = (await req.json()) as typeof body
   } catch {
@@ -425,6 +507,8 @@ export async function POST(req: NextRequest) {
   if (!question.trim()) {
     return NextResponse.json({ error: 'Question is required.' }, { status: 400 })
   }
+  // Earlier turns of this conversation, held by the browser (untrusted: capped and validated)
+  const history = parseHistory(body.history)
 
   // Start from an empty context so this request is its own trace root
   // instead of a child of Next.js's internal request span.
@@ -440,12 +524,12 @@ export async function POST(req: NextRequest) {
             metadata: { model: MODEL },
           },
           async () => {
-            root.update({ input: { question } })
+            root.update({ input: { question, historyTurns: history.length } })
             const traceId = tracingEnabled ? getActiveTraceId() : undefined
 
             let result: PipelineResult
             try {
-              result = await runPipeline(question)
+              result = await runPipeline(question, history)
             } catch (e: unknown) {
               const msg = errorMessage(e)
               console.error('[chat] error:', msg)
@@ -466,10 +550,16 @@ export async function POST(req: NextRequest) {
             root.update({
               output: {
                 answer: result.body.answer ?? result.body.error,
+                standalone_question: result.standaloneQuestion ?? null,
                 sql_query: result.body.sql_query ?? null,
                 rowCount: result.rowCount ?? null,
               },
-              metadata: { outcome: result.outcome, attempts: result.attempts },
+              metadata: {
+                outcome: result.outcome,
+                attempts: result.attempts,
+                turn: history.length + 1,
+                rewritten: Boolean(result.standaloneQuestion),
+              },
               ...(level ? { level, statusMessage: result.outcome } : {}),
             })
 
