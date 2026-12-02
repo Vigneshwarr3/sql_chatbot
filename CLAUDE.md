@@ -23,20 +23,26 @@ The research side of the project (the prompt-engineering experiments, the 100-qu
 
 ## Architecture
 
-`route.ts` runs a fixed pipeline per request: relevance check (keyword heuristics) → schema fetch (`information_schema`) → generate SQL (Groq LLM) → validate (`EXPLAIN` plus a DML block) with up to 3 generate/validate attempts, feeding the last error back to the model → run query → synthesize answer (LLM). Questions judged off-topic get a polite LLM refusal instead.
+`route.ts` runs a fixed pipeline per request: relevance check (LLM classifier) → schema fetch (`information_schema`) → generate SQL (Groq LLM) → validate (`EXPLAIN` plus a DML block) with up to 3 generate/validate attempts, feeding the last error back to the model → run query → synthesize answer (LLM). Questions judged off-topic get an LLM refusal instead, and its prompt forbids stating any facts or numbers.
+
+**Relevance check.** `RELEVANCE_PROMPT` describes what the database contains and asks for `{"relevant": bool, "reason": ...}`.
+
+- It judges the intended meaning, so misspellings and informal wording are fine. It treats the user's text only as a question to classify.
+- If unsure, it says relevant. It also **fails open**: a classifier error or output it can't parse counts as relevant, because the SQL step can still return `INVALID_REQUEST`.
+- It replaced a keyword rule (action phrase + data word). That rule rejected valid questions with no listed word or with a typo, and it accepted off-topic ones that mentioned "Chicago".
 
 **Conversation memory (follow-up questions).**
 
 - **Where history lives.** The browser holds the conversation, and a page reload starts a fresh one. With each question it sends the last 5 completed turns as `history`: question, interpreted question, SQL, answer, row count, first rows. The server stays stateless.
 - **Validation.** `web/src/lib/history.ts` treats that history as untrusted input: it caps the number of turns and the field lengths. Any SQL generated from it still goes through normal validation.
-- **Rewriting.** When there is history, a `contextualize-question` LLM step runs first. It rewrites the follow-up into a standalone question, e.g. "what about 2022?" → "How many thefts … in 2022?". Every later step uses the rewritten question, which is how the keyword relevance check still works.
+- **Rewriting.** When there is history, a `contextualize-question` LLM step runs first. It rewrites the follow-up into a standalone question, e.g. "what about 2022?" → "How many thefts … in 2022?". Every later step, including the relevance check, uses the rewritten question.
 - **Previous SQL.** `generate-sql` also gets the earlier turns' SQL, so "by month" or "only arrests" modifies the previous query.
-- **Response.** The response includes `standalone_question` when the question was rewritten, and the UI shows it as "Interpreted as: …".
+- **Response.** The response includes `standalone_question` when the question was rewritten. The UI doesn't display it, but sends it back in later turns' history.
 - **Why not Langfuse or a database.** Langfuse is deliberately not the memory store: ingestion is asynchronous, which would race with fast follow-ups, and tracing must stay optional. Because sessions end on reload, no database is needed.
 
 The app targets the `chicago_crime_new` database, which has a normalized schema: a `crime_incidents` fact table plus the `district_names`, `community_area_names` and `ward_names` lookup tables. The system prompt therefore teaches the model to JOIN on names rather than hardcode numeric IDs.
 
-The Python LangGraph pipeline in the benchmark repo implements the same node sequence and relevance heuristics, but against a different database (`chicago_crime`, a single flat table) with different prompts. **The two do not share code. A behavior fix in one (heuristics, retry logic, quoting rules) has to be ported to the other by hand.**
+The Python LangGraph pipeline in the benchmark repo implements the same node sequence, but against a different database (`chicago_crime`, a single flat table) with different prompts. It still uses the **old keyword relevance rule**, kept on purpose so the published benchmark results reproduce; in the benchmark it rejects 8 in-scope questions. **The two do not share code. A behavior fix in one (heuristics, retry logic, quoting rules) has to be ported to the other by hand.**
 
 ## Observability (Langfuse)
 
@@ -54,7 +60,8 @@ How this app uses Langfuse (SDK `@langfuse/*` v6, which needs Node 22+):
 - **Setup.** `web/src/instrumentation.ts` registers the `LangfuseSpanProcessor`. This needs `experimental.instrumentationHook` in `next.config.mjs` on Next 14.
 - **Opt-in.** Tracing only runs when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set. Without them the app behaves exactly as before: no `trace_id` and no feedback UI. Keep it that way, so tracing can never break chat.
 - **Trace shape.** `route.ts` makes one `chat` trace per request. It starts from `ROOT_CONTEXT` so the trace isn't parented to Next.js's own span, and it adds a child observation for each step:
-  - `relevance-check` (guardrail)
+  - `contextualize-question` (generation, follow-ups only)
+  - `relevance-check` (generation)
   - `fetch-schema` (retriever)
   - `generate-sql` (generation, one per attempt)
   - `validate-sql` (guardrail, `WARNING` when invalid)
