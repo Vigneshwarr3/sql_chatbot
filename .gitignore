@@ -50,4 +50,7 @@ __pycache__/
 *.csv
 Reference
 Review
-langfuse
+chicago-text2sql-benchmark
+
+# Finished paper materials: kept locally, never published
+archives/paper/
