@@ -11,22 +11,18 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # Joins the tailnet as an ephemeral node tagged tag:ci, using a Tailscale
+      # OAuth client. Unlike auth keys (max 90 days), OAuth clients don't expire.
+      # The old TS_AUTHKEY expired ~90 days after the 2026-08-30 deploy, which
+      # broke every deploy from 2026-12-02 on.
+      # `ping` makes this step fail if the server isn't reachable over the tailnet.
       - name: Connect to Tailscale
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@v4
         with:
-          authkey: ${{ secrets.TS_AUTHKEY }}
-          args: --ssh
-
-      # Wait until the server is actually reachable over the tailnet (not a fixed
-      # sleep). A failed deploy on 2026-12-02 never reached sshd within the SSH
-      # action's 30 s default timeout.
-      - name: Wait for server over Tailscale
-        run: |
-          for i in $(seq 1 24); do
-            if tailscale ping -c 1 --timeout 5s 100.90.162.48; then exit 0; fi
-            echo "server not reachable yet (attempt $i/24)"; sleep 5
-          done
-          echo "::error::server 100.90.162.48 unreachable over Tailscale after ~3 min"; exit 1
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: 100.90.162.48
 
       - name: Deploy to server
         uses: appleboy/ssh-action@v1.0.3
